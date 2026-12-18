@@ -716,9 +716,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
                 if (offerToken.get() != myToken) return
-                isConnected = (s == PeerConnection.IceConnectionState.CONNECTED)
+                val up = (s == PeerConnection.IceConnectionState.CONNECTED || s == PeerConnection.IceConnectionState.COMPLETED)
+                isConnected = up
                 runOnUiThread {
-                    if (s == PeerConnection.IceConnectionState.CONNECTED) {
+                    if (up) {
                         scanningQr = false
                         statusTxt.text = "Connected to Mac ✓"
                     } else if (s != null) {
