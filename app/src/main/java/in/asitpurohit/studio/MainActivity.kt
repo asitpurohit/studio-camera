@@ -14,12 +14,15 @@ import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Size
 import android.view.MotionEvent
 import android.widget.Button
+import android.widget.EditText
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -28,6 +31,8 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -38,7 +43,9 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import org.json.JSONObject
 import org.webrtc.AudioTrack
@@ -92,7 +99,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val netExec = Executors.newSingleThreadExecutor()
     private val camExec = Executors.newSingleThreadExecutor()
-    private val scanner = BarcodeScanning.getClient()
+    private val scanner = BarcodeScanning.getClient(
+        BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+    )
 
     private var camera: Camera? = null
     private var videoCapture: VideoCapture<Recorder>? = null
@@ -157,7 +166,30 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         scanBtn.setOnClickListener {
             scanningQr = true
-            statusTxt.text = "Point camera at Mac QR code"
+            statusTxt.text = "Point camera at Mac QR (long-press to type IP)"
+        }
+        scanBtn.setOnLongClickListener {
+            val inp = EditText(this).apply {
+                hint = "e.g. 10.118.79.199"
+                setText(serverBase?.removePrefix("https://")?.substringBefore(":") ?: "")
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Enter Mac IP")
+                .setView(inp)
+                .setPositiveButton("Connect") { _, _ ->
+                    val raw = inp.text.toString().trim()
+                    if (raw.isNotEmpty()) {
+                        val url = if (raw.startsWith("http")) raw else "https://$raw:8443"
+                        scanningQr = false
+                        serverBase = url.trimEnd('/')
+                        getSharedPreferences("studio", MODE_PRIVATE).edit().putString("server", serverBase).apply()
+                        statusTxt.text = "Connecting to $serverBase"
+                        startNetworkLoop(forceReconnect = true)
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            true
         }
 
         recBtn.setOnClickListener {
@@ -230,7 +262,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 .build()
             videoCapture = VideoCapture.withOutput(recorder)
 
+            val resSel = ResolutionSelector.Builder()
+                .setResolutionStrategy(ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                .build()
+
             val analysis = ImageAnalysis.Builder()
+                .setResolutionSelector(resSel)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                 .build()
@@ -242,14 +279,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         val input = InputImage.fromMediaImage(img, proxy.imageInfo.rotationDegrees)
                         scanner.process(input)
                             .addOnSuccessListener { codes ->
-                                val hit = codes.firstOrNull()?.rawValue
-                                if (hit != null && hit.startsWith("https://")) {
+                                val hit = codes.firstOrNull()?.rawValue?.trim()
+                                if (!hit.isNullOrEmpty() && hit.startsWith("http")) {
                                     scanningQr = false
                                     serverBase = hit.trimEnd('/')
                                     getSharedPreferences("studio", MODE_PRIVATE).edit().putString("server", serverBase).apply()
                                     runOnUiThread { statusTxt.text = "Paired: $serverBase" }
-                                    startNetworkLoop()
+                                    startNetworkLoop(forceReconnect = true)
                                 }
+                            }
+                            .addOnFailureListener { e ->
+                                runOnUiThread { statusTxt.text = "QR err: ${e.localizedMessage}" }
                             }
                             .addOnCompleteListener { proxy.close() }
                     } else {
@@ -343,8 +383,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private var netStarted = false
-    private fun startNetworkLoop() {
-        if (netStarted) return
+    private fun startNetworkLoop(forceReconnect: Boolean = false) {
+        if (netStarted) {
+            if (forceReconnect) netExec.execute { createAndSendOffer() }
+            return
+        }
         netStarted = true
         netExec.execute {
             val st = getJson("/api/status")
