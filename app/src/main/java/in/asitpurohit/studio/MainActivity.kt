@@ -240,7 +240,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(applicationContext).createInitializationOptions()
         )
-        val adm = JavaAudioDeviceModule.builder(applicationContext).createAudioDeviceModule()
+        val adm = JavaAudioDeviceModule.builder(applicationContext)
+            .setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+            .setUseHardwareAcousticEchoCanceler(false)
+            .setUseHardwareNoiseSuppressor(false)
+            .createAudioDeviceModule()
         pcFactory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, false))
@@ -250,7 +254,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         videoSource = pcFactory?.createVideoSource(false)
         videoSource?.capturerObserver?.onCapturerStarted(true)
         videoTrack = pcFactory?.createVideoTrack("ARDAMSv0", videoSource)
-        val audioSource = pcFactory?.createAudioSource(MediaConstraints())
+        val audioConstraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
+            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "false"))
+            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
+            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "false"))
+        }
+        val audioSource = pcFactory?.createAudioSource(audioConstraints)
         audioTrack = pcFactory?.createAudioTrack("ARDAMSa0", audioSource)
     }
 
