@@ -160,8 +160,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val saved = getSharedPreferences("studio", MODE_PRIVATE).getString("server", null)
         if (saved != null) {
             serverBase = saved
-            scanningQr = false
-            statusTxt.text = "Connecting to $saved"
+            scanningQr = true
+            statusTxt.text = "Connecting to $saved (or scan QR)"
         }
 
         scanBtn.setOnClickListener {
@@ -400,7 +400,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 updateMicInfo()
                 createAndSendOffer()
             } else {
-                runOnUiThread { statusTxt.text = "Cannot reach Mac" }
+                scanningQr = true
+                runOnUiThread { statusTxt.text = "Point camera at Mac QR" }
             }
             while (running) {
                 try {
@@ -439,8 +440,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
-                runOnUiThread {
-                    if (s == PeerConnection.IceConnectionState.CONNECTED) statusTxt.text = "Connected to Mac ✓"
+                if (s == PeerConnection.IceConnectionState.CONNECTED) {
+                    scanningQr = false
+                    runOnUiThread { statusTxt.text = "Connected to Mac ✓" }
                 }
             }
             override fun onIceConnectionReceivingChange(b: Boolean) {}
