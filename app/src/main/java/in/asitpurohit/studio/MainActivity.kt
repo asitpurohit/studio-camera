@@ -50,6 +50,7 @@ import com.google.mlkit.vision.common.InputImage
 import org.json.JSONObject
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
@@ -241,6 +242,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         pcFactory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
             .createPeerConnectionFactory()
 
         videoSource = pcFactory?.createVideoSource(false)
