@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -16,9 +17,10 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Size
 import android.view.MotionEvent
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
-import android.widget.SeekBar
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -91,6 +93,7 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private lateinit var previewView: PreviewView
+    private lateinit var fxPreview: ImageView
     private lateinit var statusTxt: TextView
     private lateinit var infoTxt: TextView
     private lateinit var scanBtn: Button
@@ -105,6 +108,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var camera: Camera? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
+    private var fxRecorder: BitmapVideoRecorder? = null
+    private val bgProcessor = BgProcessor()
+    private var lastFrameW = 720
+    private var lastFrameH = 1280
     private var selectedQuality: Quality = Quality.FHD
 
     private var scanningQr = true
@@ -125,6 +132,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastRecSeq = 0
     private var lastCamSeq = 0
     private var lastFocusSeq = 0
+    private var lastBgImgSeq = 0
 
     private lateinit var sensorManager: SensorManager
     private var lastOrientSent = 0L
@@ -151,6 +159,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         trustLocalHttps()
 
         previewView = findViewById(R.id.previewView)
+        fxPreview = findViewById(R.id.fxPreview)
         statusTxt = findViewById(R.id.statusTxt)
         infoTxt = findViewById(R.id.infoTxt)
         scanBtn = findViewById(R.id.scanBtn)
@@ -193,7 +202,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         recBtn.setOnClickListener {
-            if (activeRecording != null) stopRecording() else startRecording()
+            if (activeRecording != null || fxRecorder != null) stopRecording() else startRecording()
         }
 
         setupTapToFocus()
@@ -305,6 +314,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun pushFrameToWebRtc(proxy: ImageProxy) {
         val src = videoSource ?: return
+        if (bgProcessor.bgMode != "off") {
+            val bmp = bgProcessor.process(proxy)
+            lastFrameW = bmp.width
+            lastFrameH = bmp.height
+            fxRecorder?.drawFrame(bmp)
+            runOnUiThread {
+                if (bgProcessor.bgMode != "off") fxPreview.setImageBitmap(bmp)
+            }
+            val i420 = bgProcessor.bitmapToI420(bmp)
+            val frame = VideoFrame(i420, 0, System.nanoTime())
+            src.capturerObserver.onFrameCaptured(frame)
+            frame.release()
+            return
+        }
         val planes = proxy.planes
         if (planes.size < 3) return
         val w = proxy.width
@@ -337,8 +360,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     @SuppressLint("MissingPermission")
     private fun startRecording() {
+        if (activeRecording != null || fxRecorder != null) return
+        if (bgProcessor.bgMode != "off") {
+            val rec = BitmapVideoRecorder(contentResolver, lastFrameW, lastFrameH)
+            if (rec.start()) {
+                fxRecorder = rec
+                recBtn.text = "Stop"
+                statusTxt.text = "Recording FX to Gallery…"
+                netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true)) }
+            } else {
+                statusTxt.text = "FX record failed"
+            }
+            return
+        }
         val vc = videoCapture ?: return
-        if (activeRecording != null) return
         val name = "Studio-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val cv = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
@@ -368,6 +403,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun stopRecording() {
+        val fx = fxRecorder
+        if (fx != null) {
+            fxRecorder = null
+            recBtn.text = "Record"
+            statusTxt.text = "Saving FX to Gallery…"
+            netExec.execute {
+                fx.stop()
+                postJson("/api/rec_state", JSONObject().put("recording", false))
+                runOnUiThread { statusTxt.text = "Saved FX to Gallery ✓" }
+            }
+            return
+        }
         activeRecording?.stop()
         activeRecording = null
     }
@@ -405,10 +452,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     if (cur.optInt("rec_seq", 0) > lastRecSeq) {
                         lastRecSeq = cur.optInt("rec_seq", 0)
                         val cmd = cur.optString("rec_cmd", "")
+                        val busy = activeRecording != null || fxRecorder != null
                         runOnUiThread {
-                            if (cmd == "start" && activeRecording == null) startRecording()
-                            else if (cmd == "stop" && activeRecording != null) stopRecording()
+                            if (cmd == "start" && !busy) startRecording()
+                            else if (cmd == "stop" && busy) stopRecording()
                         }
+                    }
+                    val newBgMode = cur.optString("bg_mode", "off")
+                    if (newBgMode != bgProcessor.bgMode) {
+                        bgProcessor.bgMode = newBgMode
+                        runOnUiThread {
+                            fxPreview.visibility = if (newBgMode != "off") View.VISIBLE else View.GONE
+                        }
+                    }
+                    val imgSeq = cur.optInt("bg_img_seq", 0)
+                    if (imgSeq > lastBgImgSeq) {
+                        lastBgImgSeq = imgSeq
+                        fetchBgImage()
                     }
                     if (cur.optInt("cam_seq", 0) > lastCamSeq) {
                         lastCamSeq = cur.optInt("cam_seq", 0)
@@ -658,8 +718,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         HttpsURLConnection.setDefaultHostnameVerifier(HostnameVerifier { _, _ -> true })
     }
 
+    private fun fetchBgImage() {
+        val base = serverBase ?: return
+        try {
+            val conn = URL("$base/api/bg_image").openConnection() as HttpsURLConnection
+            conn.connectTimeout = 3000; conn.readTimeout = 5000
+            conn.inputStream.use { inp ->
+                val bmp = BitmapFactory.decodeStream(inp)
+                if (bmp != null) bgProcessor.customBg = bmp
+            }
+        } catch (_: Exception) {}
+    }
+
     override fun onDestroy() {
         running = false
+        fxRecorder?.stop()
+        bgProcessor.close()
         super.onDestroy()
     }
 }
