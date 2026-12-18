@@ -117,6 +117,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var eglBase: EglBase? = null
     private var pcFactory: PeerConnectionFactory? = null
     private var peerConn: PeerConnection? = null
+    private val offerToken = java.util.concurrent.atomic.AtomicInteger(0)
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
     private var audioTrack: AudioTrack? = null
@@ -437,19 +438,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun createAndSendOffer() {
         val f = pcFactory ?: return
+        val myToken = offerToken.incrementAndGet()
         peerConn?.close()
         val cfg = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         }
         val gatherLatch = java.util.concurrent.CountDownLatch(1)
         var iceCount = 0
-        peerConn = f.createPeerConnection(cfg, object : PeerConnection.Observer {
+        val pc = f.createPeerConnection(cfg, object : PeerConnection.Observer {
             override fun onIceCandidate(c: IceCandidate?) {
                 if (c != null) iceCount++
             }
             override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
+                if (offerToken.get() != myToken) return
                 runOnUiThread {
                     if (s == PeerConnection.IceConnectionState.CONNECTED) {
                         scanningQr = false
@@ -470,19 +473,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             override fun onDataChannel(d: DataChannel?) {}
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {}
-        })
-        videoTrack?.let { peerConn?.addTrack(it, listOf("studio")) }
-        audioTrack?.let { peerConn?.addTrack(it, listOf("studio")) }
+        }) ?: return
+        peerConn = pc
+        videoTrack?.let { pc.addTrack(it, listOf("studio")) }
+        audioTrack?.let { pc.addTrack(it, listOf("studio")) }
 
-        peerConn?.createOffer(object : SdpObserver {
+        pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription) {
-                peerConn?.setLocalDescription(object : SdpObserver {
+                if (offerToken.get() != myToken) return
+                pc.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
+                        if (offerToken.get() != myToken) return
                         netExec.execute {
+                            if (offerToken.get() != myToken) return@execute
                             runOnUiThread { statusTxt.text = "Gathering ICE…" }
                             gatherLatch.await(3, TimeUnit.SECONDS)
-                            val localSdp = peerConn?.localDescription?.description ?: sdp.description
+                            if (offerToken.get() != myToken) return@execute
+                            val localSdp = pc.localDescription?.description ?: sdp.description
                             runOnUiThread { statusTxt.text = "Sending offer ($iceCount ICE)…" }
                             val res = postJson("/api/offer", JSONObject().put("sdp", localSdp))
                             val sess = res?.optInt("session", 0) ?: 0
@@ -490,41 +498,50 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                 runOnUiThread { statusTxt.text = "Waiting for Mac answer…" }
                                 var gotAnswer = false
                                 for (i in 0 until 40) {
+                                    if (offerToken.get() != myToken) return@execute
                                     Thread.sleep(400)
+                                    if (offerToken.get() != myToken) return@execute
                                     val ans = getJson("/api/answer?session=$sess")
                                     val ansSdp = ans?.optString("sdp", "")
                                     if (!ansSdp.isNullOrEmpty()) {
                                         gotAnswer = true
+                                        if (offerToken.get() != myToken || pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                                            return@execute
+                                        }
                                         runOnUiThread { statusTxt.text = "Applying answer…" }
-                                        peerConn?.setRemoteDescription(object : SdpObserver {
+                                        pc.setRemoteDescription(object : SdpObserver {
                                             override fun onCreateSuccess(p0: SessionDescription?) {}
                                             override fun onSetSuccess() {
+                                                if (offerToken.get() != myToken) return
                                                 runOnUiThread { statusTxt.text = "Answer applied, connecting…" }
                                             }
                                             override fun onCreateFailure(p0: String?) {}
                                             override fun onSetFailure(err: String?) {
+                                                if (offerToken.get() != myToken) return
                                                 runOnUiThread { statusTxt.text = "Answer err: $err" }
                                             }
                                         }, SessionDescription(SessionDescription.Type.ANSWER, ansSdp))
                                         break
                                     }
                                 }
-                                if (!gotAnswer) {
+                                if (!gotAnswer && offerToken.get() == myToken) {
                                     runOnUiThread { statusTxt.text = "Mac answer timeout" }
                                 }
-                            } else {
+                            } else if (offerToken.get() == myToken) {
                                 runOnUiThread { statusTxt.text = "Offer failed" }
                             }
                         }
                     }
                     override fun onCreateFailure(p0: String?) {}
                     override fun onSetFailure(err: String?) {
+                        if (offerToken.get() != myToken) return
                         runOnUiThread { statusTxt.text = "Local SDP err: $err" }
                     }
                 }, sdp)
             }
             override fun onSetSuccess() {}
             override fun onCreateFailure(err: String?) {
+                if (offerToken.get() != myToken) return
                 runOnUiThread { statusTxt.text = "Create offer err: $err" }
             }
             override fun onSetFailure(p0: String?) {}
