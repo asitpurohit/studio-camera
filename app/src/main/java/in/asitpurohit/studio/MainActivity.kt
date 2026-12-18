@@ -46,7 +46,7 @@ import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
-import org.webrtc.JavaI40Buffer
+import org.webrtc.JavaI420Buffer
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
@@ -279,7 +279,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (planes.size < 3) return
         val w = proxy.width
         val h = proxy.height
-        val i420 = JavaI40Buffer.allocate(w, h)
+        val i420 = JavaI420Buffer.allocate(w, h)
         copyPlane(planes[0].buffer, planes[0].rowStride, planes[0].pixelStride, i420.dataY, i420.strideY, w, h)
         copyPlane(planes[1].buffer, planes[1].rowStride, planes[1].pixelStride, i420.dataU, i420.strideU, w / 2, h / 2)
         copyPlane(planes[2].buffer, planes[2].rowStride, planes[2].pixelStride, i420.dataV, i420.strideV, w / 2, h / 2)
