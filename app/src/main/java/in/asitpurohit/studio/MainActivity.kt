@@ -129,6 +129,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var audioTrack: AudioTrack? = null
 
     @Volatile private var running = true
+    @Volatile private var isConnected = false
     private var lastNeedOffer = 0
     private var lastRecSeq = 0
     private var lastCamSeq = 0
@@ -210,6 +211,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         setupTapToFocus()
+        startDiscoveryLoop()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -640,6 +642,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
                 if (offerToken.get() != myToken) return
+                isConnected = (s == PeerConnection.IceConnectionState.CONNECTED)
                 runOnUiThread {
                     if (s == PeerConnection.IceConnectionState.CONNECTED) {
                         scanningQr = false
@@ -841,6 +844,66 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 if (bmp != null) bgProcessor.customBg = bmp
             }
         } catch (_: Exception) {}
+    }
+
+    private fun startDiscoveryLoop() {
+        netExec.execute {
+            val sock = try {
+                java.net.DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    soTimeout = 1500
+                    bind(java.net.InetSocketAddress(8444))
+                }
+            } catch (_: Exception) {
+                try {
+                    java.net.DatagramSocket().apply {
+                        broadcast = true
+                        soTimeout = 1500
+                    }
+                } catch (_: Exception) { null }
+            } ?: return@execute
+
+            val probe = "STUDIO_DISCOVER".toByteArray()
+            val buf = ByteArray(512)
+            while (running) {
+                try {
+                    if (!isConnected) {
+                        val targets = mutableListOf(java.net.InetAddress.getByName("255.255.255.255"))
+                        try {
+                            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+                            while (ifaces.hasMoreElements()) {
+                                val nif = ifaces.nextElement()
+                                if (!nif.isUp || nif.isLoopback) continue
+                                for (ia in nif.interfaceAddresses) {
+                                    ia.broadcast?.let { targets.add(it) }
+                                }
+                            }
+                        } catch (_: Exception) {}
+                        for (addr in targets) {
+                            try {
+                                sock.send(java.net.DatagramPacket(probe, probe.size, addr, 8444))
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    val pkt = java.net.DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length)
+                    val obj = JSONObject(msg)
+                    val url = obj.optString("url", "").trimEnd('/')
+                    if (obj.optInt("studio", 0) == 1 && url.startsWith("https://") && (!isConnected || url != serverBase)) {
+                        serverBase = url
+                        scanningQr = false
+                        getSharedPreferences("studio", MODE_PRIVATE).edit().putString("server", url).apply()
+                        runOnUiThread { statusTxt.text = "Found Mac: $url" }
+                        startNetworkLoop(forceReconnect = true)
+                    }
+                } catch (_: Exception) {
+                    if (isConnected) Thread.sleep(2000)
+                }
+            }
+            try { sock.close() } catch (_: Exception) {}
+        }
     }
 
     override fun onDestroy() {
