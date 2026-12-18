@@ -508,6 +508,58 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 lastTakeUri = null
                 runOnUiThread { statusTxt.text = "Saved to Gallery ✓" }
             }
+            "phone_merge" -> {
+                runOnUiThread { statusTxt.text = "Merging Mac mic…" }
+                val base = serverBase ?: return
+                try {
+                    val enc = java.net.URLEncoder.encode(name, "UTF-8")
+                    val conn = URL("$base/api/upload?name=$enc&mode=phone").openConnection() as HttpsURLConnection
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.setChunkedStreamingMode(65536)
+                    conn.setRequestProperty("Content-Type", "video/mp4")
+                    contentResolver.openInputStream(uri)?.use { inp ->
+                        conn.outputStream.use { out ->
+                            val buf = ByteArray(65536)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    val respTxt = BufferedReader(InputStreamReader(conn.inputStream)).readText()
+                    val obj = JSONObject(respTxt)
+                    val dlUrl = obj.optString("url", "")
+                    val dlName = obj.optString("name", name)
+                    if (dlUrl.isNotEmpty()) {
+                        val cv = ContentValues().apply {
+                            put(MediaStore.Video.Media.DISPLAY_NAME, dlName)
+                            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                            put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/StudioMonitor")
+                        }
+                        val outUri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+                        if (outUri != null) {
+                            val dlConn = URL(base + dlUrl).openConnection() as HttpsURLConnection
+                            dlConn.inputStream.use { inp ->
+                                contentResolver.openOutputStream(outUri)?.use { out ->
+                                    val buf = ByteArray(65536)
+                                    while (true) {
+                                        val n = inp.read(buf)
+                                        if (n <= 0) break
+                                        out.write(buf, 0, n)
+                                    }
+                                }
+                            }
+                            try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                            lastTakeUri = null
+                            runOnUiThread { statusTxt.text = "Saved (Mac Mic) to Gallery ✓" }
+                        }
+                    }
+                } catch (_: Exception) {
+                    runOnUiThread { statusTxt.text = "Mac mic merge failed" }
+                }
+            }
             "discard" -> {
                 try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
                 lastTakeUri = null
