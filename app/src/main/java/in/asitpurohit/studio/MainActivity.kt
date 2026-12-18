@@ -113,6 +113,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var minZoom = 1f
     private var maxZoom = 5f
 
+    private var eglBase: EglBase? = null
     private var pcFactory: PeerConnectionFactory? = null
     private var peerConn: PeerConnection? = null
     private var videoSource: VideoSource? = null
@@ -232,7 +233,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun initWebRtc() {
-        val egl = EglBase.create()
+        val egl = EglBase.create().also { eglBase = it }
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(applicationContext).createInitializationOptions()
         )
@@ -243,6 +244,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .createPeerConnectionFactory()
 
         videoSource = pcFactory?.createVideoSource(false)
+        videoSource?.capturerObserver?.onCapturerStarted(true)
         videoTrack = pcFactory?.createVideoTrack("ARDAMSv0", videoSource)
         val audioSource = pcFactory?.createAudioSource(MediaConstraints())
         audioTrack = pcFactory?.createAudioTrack("ARDAMSa0", audioSource)
@@ -434,19 +436,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun createAndSendOffer() {
         val f = pcFactory ?: return
         peerConn?.close()
-        val cfg = PeerConnection.RTCConfiguration(emptyList())
+        val cfg = PeerConnection.RTCConfiguration(emptyList()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        }
+        val gatherLatch = java.util.concurrent.CountDownLatch(1)
+        var iceCount = 0
         peerConn = f.createPeerConnection(cfg, object : PeerConnection.Observer {
-            override fun onIceCandidate(c: IceCandidate?) {}
+            override fun onIceCandidate(c: IceCandidate?) {
+                if (c != null) iceCount++
+            }
             override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
-                if (s == PeerConnection.IceConnectionState.CONNECTED) {
-                    scanningQr = false
-                    runOnUiThread { statusTxt.text = "Connected to Mac ✓" }
+                runOnUiThread {
+                    if (s == PeerConnection.IceConnectionState.CONNECTED) {
+                        scanningQr = false
+                        statusTxt.text = "Connected to Mac ✓"
+                    } else if (s != null) {
+                        statusTxt.text = "ICE: $s"
+                    }
                 }
             }
             override fun onIceConnectionReceivingChange(b: Boolean) {}
-            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {}
+            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {
+                if (s == PeerConnection.IceGatheringState.COMPLETE) {
+                    gatherLatch.countDown()
+                }
+            }
             override fun onAddStream(s: MediaStream?) {}
             override fun onRemoveStream(s: MediaStream?) {}
             override fun onDataChannel(d: DataChannel?) {}
@@ -458,42 +474,57 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         peerConn?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription) {
-                peerConn?.setLocalDescription(this, sdp)
-                netExec.execute {
-                    runOnUiThread { statusTxt.text = "Sending offer…" }
-                    Thread.sleep(1200)
-                    val localSdp = peerConn?.localDescription?.description ?: sdp.description
-                    val res = postJson("/api/offer", JSONObject().put("sdp", localSdp))
-                    val sess = res?.optInt("session", 0) ?: 0
-                    if (sess > 0) {
-                        runOnUiThread { statusTxt.text = "Waiting for Mac answer…" }
-                        var gotAnswer = false
-                        for (i in 0 until 40) {
-                            Thread.sleep(400)
-                            val ans = getJson("/api/answer?session=$sess")
-                            val ansSdp = ans?.optString("sdp", "")
-                            if (!ansSdp.isNullOrEmpty()) {
-                                gotAnswer = true
-                                runOnUiThread { statusTxt.text = "Answer received…" }
-                                peerConn?.setRemoteDescription(object : SdpObserver {
-                                    override fun onCreateSuccess(p0: SessionDescription?) {}
-                                    override fun onSetSuccess() {}
-                                    override fun onCreateFailure(p0: String?) {}
-                                    override fun onSetFailure(p0: String?) {}
-                                }, SessionDescription(SessionDescription.Type.ANSWER, ansSdp))
-                                break
+                peerConn?.setLocalDescription(object : SdpObserver {
+                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                    override fun onSetSuccess() {
+                        netExec.execute {
+                            runOnUiThread { statusTxt.text = "Gathering ICE…" }
+                            gatherLatch.await(3, TimeUnit.SECONDS)
+                            val localSdp = peerConn?.localDescription?.description ?: sdp.description
+                            runOnUiThread { statusTxt.text = "Sending offer ($iceCount ICE)…" }
+                            val res = postJson("/api/offer", JSONObject().put("sdp", localSdp))
+                            val sess = res?.optInt("session", 0) ?: 0
+                            if (sess > 0) {
+                                runOnUiThread { statusTxt.text = "Waiting for Mac answer…" }
+                                var gotAnswer = false
+                                for (i in 0 until 40) {
+                                    Thread.sleep(400)
+                                    val ans = getJson("/api/answer?session=$sess")
+                                    val ansSdp = ans?.optString("sdp", "")
+                                    if (!ansSdp.isNullOrEmpty()) {
+                                        gotAnswer = true
+                                        runOnUiThread { statusTxt.text = "Applying answer…" }
+                                        peerConn?.setRemoteDescription(object : SdpObserver {
+                                            override fun onCreateSuccess(p0: SessionDescription?) {}
+                                            override fun onSetSuccess() {
+                                                runOnUiThread { statusTxt.text = "Answer applied, connecting…" }
+                                            }
+                                            override fun onCreateFailure(p0: String?) {}
+                                            override fun onSetFailure(err: String?) {
+                                                runOnUiThread { statusTxt.text = "Answer err: $err" }
+                                            }
+                                        }, SessionDescription(SessionDescription.Type.ANSWER, ansSdp))
+                                        break
+                                    }
+                                }
+                                if (!gotAnswer) {
+                                    runOnUiThread { statusTxt.text = "Mac answer timeout" }
+                                }
+                            } else {
+                                runOnUiThread { statusTxt.text = "Offer failed" }
                             }
                         }
-                        if (!gotAnswer) {
-                            runOnUiThread { statusTxt.text = "Mac answer timeout" }
-                        }
-                    } else {
-                        runOnUiThread { statusTxt.text = "Offer failed" }
                     }
-                }
+                    override fun onCreateFailure(p0: String?) {}
+                    override fun onSetFailure(err: String?) {
+                        runOnUiThread { statusTxt.text = "Local SDP err: $err" }
+                    }
+                }, sdp)
             }
             override fun onSetSuccess() {}
-            override fun onCreateFailure(p0: String?) {}
+            override fun onCreateFailure(err: String?) {
+                runOnUiThread { statusTxt.text = "Create offer err: $err" }
+            }
             override fun onSetFailure(p0: String?) {}
         }, MediaConstraints())
     }
