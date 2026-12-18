@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var scanBtn: Button
     private lateinit var recBtn: Button
 
-    private val netExec = Executors.newSingleThreadExecutor()
+    private val netExec = Executors.newCachedThreadPool()
     private val camExec = Executors.newSingleThreadExecutor()
     private val scanner = BarcodeScanning.getClient(
         BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
@@ -390,6 +390,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         netStarted = true
         netExec.execute {
+            runOnUiThread { statusTxt.text = "Connecting to Mac…" }
             val st = getJson("/api/status")
             if (st != null) {
                 lastNeedOffer = st.optInt("need_offer", 0)
@@ -398,6 +399,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 sendBattery()
                 updateMicInfo()
                 createAndSendOffer()
+            } else {
+                runOnUiThread { statusTxt.text = "Cannot reach Mac" }
             }
             while (running) {
                 try {
@@ -455,16 +458,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             override fun onCreateSuccess(sdp: SessionDescription) {
                 peerConn?.setLocalDescription(this, sdp)
                 netExec.execute {
+                    runOnUiThread { statusTxt.text = "Sending offer…" }
                     Thread.sleep(1200)
                     val localSdp = peerConn?.localDescription?.description ?: sdp.description
                     val res = postJson("/api/offer", JSONObject().put("sdp", localSdp))
                     val sess = res?.optInt("session", 0) ?: 0
                     if (sess > 0) {
+                        runOnUiThread { statusTxt.text = "Waiting for Mac answer…" }
+                        var gotAnswer = false
                         for (i in 0 until 40) {
                             Thread.sleep(400)
                             val ans = getJson("/api/answer?session=$sess")
                             val ansSdp = ans?.optString("sdp", "")
                             if (!ansSdp.isNullOrEmpty()) {
+                                gotAnswer = true
+                                runOnUiThread { statusTxt.text = "Answer received…" }
                                 peerConn?.setRemoteDescription(object : SdpObserver {
                                     override fun onCreateSuccess(p0: SessionDescription?) {}
                                     override fun onSetSuccess() {}
@@ -474,6 +482,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                 break
                             }
                         }
+                        if (!gotAnswer) {
+                            runOnUiThread { statusTxt.text = "Mac answer timeout" }
+                        }
+                    } else {
+                        runOnUiThread { statusTxt.text = "Offer failed" }
                     }
                 }
             }
