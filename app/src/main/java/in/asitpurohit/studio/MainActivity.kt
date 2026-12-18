@@ -609,12 +609,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 try {
                     Thread.sleep(600)
                     val cur = getJson("/api/status") ?: continue
-                    if (cur.optInt("need_offer", 0) > lastNeedOffer) {
-                        lastNeedOffer = cur.optInt("need_offer", 0)
+                    val needSeq = cur.optInt("need_offer", 0)
+                    if (needSeq < lastNeedOffer) lastNeedOffer = needSeq
+                    if (needSeq > lastNeedOffer) {
+                        lastNeedOffer = needSeq
                         createAndSendOffer()
                     }
-                    if (cur.optInt("rec_seq", 0) > lastRecSeq) {
-                        lastRecSeq = cur.optInt("rec_seq", 0)
+                    val rSeq = cur.optInt("rec_seq", 0)
+                    if (rSeq < lastRecSeq) lastRecSeq = rSeq
+                    if (rSeq > lastRecSeq) {
+                        lastRecSeq = rSeq
                         val cmd = cur.optString("rec_cmd", "")
                         val busy = activeRecording != null || fxRecorder != null
                         runOnUiThread {
