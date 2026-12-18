@@ -93,8 +93,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var previewView: PreviewView
     private lateinit var statusTxt: TextView
     private lateinit var infoTxt: TextView
-    private lateinit var zoomTxt: TextView
-    private lateinit var zoomBar: SeekBar
     private lateinit var scanBtn: Button
     private lateinit var recBtn: Button
 
@@ -126,6 +124,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastNeedOffer = 0
     private var lastRecSeq = 0
     private var lastCamSeq = 0
+    private var lastFocusSeq = 0
 
     private lateinit var sensorManager: SensorManager
     private var lastOrientSent = 0L
@@ -154,8 +153,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         previewView = findViewById(R.id.previewView)
         statusTxt = findViewById(R.id.statusTxt)
         infoTxt = findViewById(R.id.infoTxt)
-        zoomTxt = findViewById(R.id.zoomTxt)
-        zoomBar = findViewById(R.id.zoomBar)
         scanBtn = findViewById(R.id.scanBtn)
         recBtn = findViewById(R.id.recBtn)
 
@@ -198,17 +195,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         recBtn.setOnClickListener {
             if (activeRecording != null) stopRecording() else startRecording()
         }
-
-        zoomBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                val ratio = minZoom + (maxZoom - minZoom) * (p / 100f)
-                camera?.cameraControl?.setZoomRatio(ratio)
-                zoomTxt.text = String.format(Locale.US, "%.1fx", ratio)
-            }
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
-            override fun onStopTrackingTouch(sb: SeekBar?) {}
-        })
 
         setupTapToFocus()
 
@@ -311,7 +297,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             camera?.cameraInfo?.zoomState?.observe(this) { zs ->
                 minZoom = zs.minZoomRatio
                 maxZoom = zs.maxZoomRatio
-                zoomTxt.text = String.format(Locale.US, "%.1fx", zs.zoomRatio)
             }
             updateMicInfo()
             if (serverBase != null) startNetworkLoop()
@@ -401,6 +386,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 lastNeedOffer = st.optInt("need_offer", 0)
                 lastRecSeq = st.optInt("rec_seq", 0)
                 lastCamSeq = st.optInt("cam_seq", 0)
+                lastFocusSeq = st.optInt("cam_focus_seq", 0)
                 sendBattery()
                 updateMicInfo()
                 createAndSendOffer()
@@ -429,6 +415,45 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         if (!cur.isNull("cam_zoom")) {
                             val z = cur.optDouble("cam_zoom", 1.0).toFloat().coerceIn(minZoom, maxZoom)
                             runOnUiThread { camera?.cameraControl?.setZoomRatio(z) }
+                        }
+                        if (!cur.isNull("cam_torch")) {
+                            val torch = cur.optBoolean("cam_torch", false)
+                            runOnUiThread { camera?.cameraControl?.enableTorch(torch) }
+                        }
+                        if (!cur.isNull("cam_ev")) {
+                            val ev = cur.optInt("cam_ev", 0)
+                            runOnUiThread {
+                                val cam = camera ?: return@runOnUiThread
+                                val range = cam.cameraInfo.exposureState.exposureCompensationRange
+                                cam.cameraControl.setExposureCompensationIndex(ev.coerceIn(range.lower, range.upper))
+                            }
+                        }
+                        val fSeq = cur.optInt("cam_focus_seq", 0)
+                        if (fSeq > lastFocusSeq) {
+                            lastFocusSeq = fSeq
+                            val fx = cur.optDouble("cam_fx", 0.5).toFloat().coerceIn(0.05f, 0.95f)
+                            val fy = cur.optDouble("cam_fy", 0.5).toFloat().coerceIn(0.05f, 0.95f)
+                            runOnUiThread {
+                                val w = previewView.width.toFloat()
+                                val h = previewView.height.toFloat()
+                                if (w > 0f && h > 0f) {
+                                    val pt = previewView.meteringPointFactory.createPoint(fx * w, fy * h)
+                                    val action = FocusMeteringAction.Builder(pt).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                                    camera?.cameraControl?.startFocusAndMetering(action)
+                                }
+                            }
+                        }
+                        val qStr = cur.optString("cam_qual", "")
+                        if (qStr.isNotEmpty() && activeRecording == null) {
+                            val newQ = when {
+                                qStr.startsWith("3840") -> Quality.UHD
+                                qStr.startsWith("1280") -> Quality.HD
+                                else -> Quality.FHD
+                            }
+                            if (newQ != selectedQuality) {
+                                selectedQuality = newQ
+                                runOnUiThread { startCamera() }
+                            }
                         }
                     }
                 } catch (_: Exception) {}
@@ -492,7 +517,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             if (offerToken.get() != myToken) return@execute
                             val localSdp = pc.localDescription?.description ?: sdp.description
                             runOnUiThread { statusTxt.text = "Sending offer ($iceCount ICE)…" }
-                            val res = postJson("/api/offer", JSONObject().put("sdp", localSdp))
+                            val res = postJson("/api/offer", JSONObject().put("sdp", localSdp).put("client", "app"))
                             val sess = res?.optInt("session", 0) ?: 0
                             if (sess > 0) {
                                 runOnUiThread { statusTxt.text = "Waiting for Mac answer…" }
