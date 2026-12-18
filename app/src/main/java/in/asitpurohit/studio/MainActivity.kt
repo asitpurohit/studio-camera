@@ -345,19 +345,38 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         frame.release()
     }
 
+    private var rowBuf = ByteArray(0)
+    private var dstRowBuf = ByteArray(0)
+
     private fun copyPlane(
         src: ByteBuffer, srcStride: Int, pixelStride: Int,
         dst: ByteBuffer, dstStride: Int, w: Int, h: Int
     ) {
         src.rewind()
         dst.rewind()
+        if (pixelStride == 1 && srcStride == w && dstStride == w) {
+            dst.put(src)
+            return
+        }
+        val needRow = maxOf(srcStride, w * pixelStride)
+        if (rowBuf.size < needRow) rowBuf = ByteArray(needRow)
+        if (dstRowBuf.size < w) dstRowBuf = ByteArray(w)
+
         for (y in 0 until h) {
-            val rowStart = y * srcStride
-            val dstStart = y * dstStride
+            src.position(y * srcStride)
+            dst.position(y * dstStride)
             if (pixelStride == 1) {
-                for (x in 0 until w) dst.put(dstStart + x, src.get(rowStart + x))
+                src.get(rowBuf, 0, w)
+                dst.put(rowBuf, 0, w)
             } else {
-                for (x in 0 until w) dst.put(dstStart + x, src.get(rowStart + x * pixelStride))
+                val span = (w - 1) * pixelStride + 1
+                src.get(rowBuf, 0, span)
+                var si = 0
+                for (x in 0 until w) {
+                    dstRowBuf[x] = rowBuf[si]
+                    si += pixelStride
+                }
+                dst.put(dstRowBuf, 0, w)
             }
         }
     }
@@ -643,7 +662,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {}
         }) ?: return
         peerConn = pc
-        videoTrack?.let { pc.addTrack(it, listOf("studio")) }
+        videoTrack?.let { vt ->
+            val sender = pc.addTrack(vt, listOf("studio"))
+            val params = sender?.parameters
+            if (params != null && params.encodings.isNotEmpty()) {
+                for (enc in params.encodings) {
+                    enc.minBitrateBps = 2_000_000
+                    enc.maxBitrateBps = 8_000_000
+                    enc.maxFramerate = 30
+                }
+                sender.parameters = params
+            }
+        }
         audioTrack?.let { pc.addTrack(it, listOf("studio")) }
 
         pc.createOffer(object : SdpObserver {
