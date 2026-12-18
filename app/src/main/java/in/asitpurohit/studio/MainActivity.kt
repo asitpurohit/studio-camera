@@ -65,6 +65,8 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.SoftwareVideoDecoderFactory
+import org.webrtc.SoftwareVideoEncoderFactory
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
@@ -247,8 +249,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .createAudioDeviceModule()
         pcFactory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, false))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
+            .setVideoEncoderFactory(SoftwareVideoEncoderFactory())
+            .setVideoDecoderFactory(SoftwareVideoDecoderFactory())
             .createPeerConnectionFactory()
 
         videoSource = pcFactory?.createVideoSource(false)
@@ -279,7 +281,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             videoCapture = VideoCapture.withOutput(recorder)
 
             val resSel = ResolutionSelector.Builder()
-                .setResolutionStrategy(ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                .setResolutionStrategy(ResolutionStrategy(Size(960, 540), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
                 .build()
 
             val analysis = ImageAnalysis.Builder()
@@ -742,8 +744,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val params = sender?.parameters
             if (params != null && params.encodings.isNotEmpty()) {
                 for (enc in params.encodings) {
-                    enc.minBitrateBps = 2_000_000
-                    enc.maxBitrateBps = 8_000_000
+                    enc.minBitrateBps = 500_000
+                    enc.maxBitrateBps = 2_500_000
                     enc.maxFramerate = 30
                 }
                 sender.parameters = params
