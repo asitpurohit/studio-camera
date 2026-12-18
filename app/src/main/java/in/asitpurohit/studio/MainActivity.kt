@@ -243,7 +243,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val adm = JavaAudioDeviceModule.builder(applicationContext).createAudioDeviceModule()
         pcFactory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, false))
             .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
             .createPeerConnectionFactory()
 
@@ -302,8 +302,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         proxy.close()
                     }
                 } else {
-                    pushFrameToWebRtc(proxy)
-                    proxy.close()
+                    try {
+                        pushFrameToWebRtc(proxy)
+                    } catch (_: Throwable) {
+                    } finally {
+                        proxy.close()
+                    }
                 }
             }
 
@@ -813,7 +817,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         val label = (usb?.productName ?: devs.firstOrNull()?.productName ?: "Phone Mic").toString()
         runOnUiThread { infoTxt.text = "Mic: $label" }
-        postJson("/api/mic", JSONObject().put("label", label))
+        netExec.execute { postJson("/api/mic", JSONObject().put("label", label)) }
     }
 
     private fun sendBattery() {
