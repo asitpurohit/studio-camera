@@ -1,0 +1,532 @@
+package `in`.asitpurohit.studio
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.BatteryManager
+import android.os.Bundle
+import android.provider.MediaStore
+import android.view.MotionEvent
+import android.widget.Button
+import android.widget.SeekBar
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.common.InputImage
+import org.json.JSONObject
+import org.webrtc.AudioTrack
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.JavaI40Buffer
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.URL
+import java.nio.ByteBuffer
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+class MainActivity : AppCompatActivity(), SensorEventListener {
+
+    private lateinit var previewView: PreviewView
+    private lateinit var statusTxt: TextView
+    private lateinit var infoTxt: TextView
+    private lateinit var zoomTxt: TextView
+    private lateinit var zoomBar: SeekBar
+    private lateinit var scanBtn: Button
+    private lateinit var recBtn: Button
+
+    private val netExec = Executors.newSingleThreadExecutor()
+    private val camExec = Executors.newSingleThreadExecutor()
+    private val scanner = BarcodeScanning.getClient()
+
+    private var camera: Camera? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var activeRecording: Recording? = null
+    private var selectedQuality: Quality = Quality.FHD
+
+    private var scanningQr = true
+    private var serverBase: String? = null
+    private var minZoom = 1f
+    private var maxZoom = 5f
+
+    private var pcFactory: PeerConnectionFactory? = null
+    private var peerConn: PeerConnection? = null
+    private var videoSource: VideoSource? = null
+    private var videoTrack: VideoTrack? = null
+    private var audioTrack: AudioTrack? = null
+
+    @Volatile private var running = true
+    private var lastNeedOffer = 0
+    private var lastRecSeq = 0
+    private var lastCamSeq = 0
+
+    private lateinit var sensorManager: SensorManager
+    private var lastOrientSent = 0L
+    private var lastRot = -1
+    private var lastTilt = -1
+    private var lastRoll = -1
+
+    private val permLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants[Manifest.permission.CAMERA] == true &&
+            grants[Manifest.permission.RECORD_AUDIO] == true
+        ) {
+            initWebRtc()
+            startCamera()
+        } else {
+            statusTxt.text = "Camera & Mic permission required"
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        trustLocalHttps()
+
+        previewView = findViewById(R.id.previewView)
+        statusTxt = findViewById(R.id.statusTxt)
+        infoTxt = findViewById(R.id.infoTxt)
+        zoomTxt = findViewById(R.id.zoomTxt)
+        zoomBar = findViewById(R.id.zoomBar)
+        scanBtn = findViewById(R.id.scanBtn)
+        recBtn = findViewById(R.id.recBtn)
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val saved = getSharedPreferences("studio", MODE_PRIVATE).getString("server", null)
+        if (saved != null) {
+            serverBase = saved
+            scanningQr = false
+            statusTxt.text = "Connecting to $saved"
+        }
+
+        scanBtn.setOnClickListener {
+            scanningQr = true
+            statusTxt.text = "Point camera at Mac QR code"
+        }
+
+        recBtn.setOnClickListener {
+            if (activeRecording != null) stopRecording() else startRecording()
+        }
+
+        zoomBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val ratio = minZoom + (maxZoom - minZoom) * (p / 100f)
+                camera?.cameraControl?.setZoomRatio(ratio)
+                zoomTxt.text = String.format(Locale.US, "%.1fx", ratio)
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+
+        setupTapToFocus()
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            initWebRtc()
+            startCamera()
+        } else {
+            permLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupTapToFocus() {
+        previewView.setOnTouchListener { _, ev ->
+            if (ev.action == MotionEvent.ACTION_UP) {
+                val pt = previewView.meteringPointFactory.createPoint(ev.x, ev.y)
+                val action = FocusMeteringAction.Builder(pt).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                camera?.cameraControl?.startFocusAndMetering(action)
+            }
+            true
+        }
+    }
+
+    private fun initWebRtc() {
+        val egl = EglBase.create()
+        PeerConnectionFactory.initialize(
+            PeerConnectionFactory.InitializationOptions.builder(applicationContext).createInitializationOptions()
+        )
+        val adm = JavaAudioDeviceModule.builder(applicationContext).createAudioDeviceModule()
+        pcFactory = PeerConnectionFactory.builder()
+            .setAudioDeviceModule(adm)
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
+            .createPeerConnectionFactory()
+
+        videoSource = pcFactory?.createVideoSource(false)
+        videoTrack = pcFactory?.createVideoTrack("ARDAMSv0", videoSource)
+        val audioSource = pcFactory?.createAudioSource(MediaConstraints())
+        audioTrack = pcFactory?.createAudioTrack("ARDAMSa0", audioSource)
+    }
+
+    @OptIn(ExperimentalGetImage::class)
+    private fun startCamera() {
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+        providerFuture.addListener({
+            val provider = providerFuture.get()
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(selectedQuality))
+                .build()
+            videoCapture = VideoCapture.withOutput(recorder)
+
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                .build()
+
+            analysis.setAnalyzer(camExec) { proxy ->
+                if (scanningQr) {
+                    val img = proxy.image
+                    if (img != null) {
+                        val input = InputImage.fromMediaImage(img, proxy.imageInfo.rotationDegrees)
+                        scanner.process(input)
+                            .addOnSuccessListener { codes ->
+                                val hit = codes.firstOrNull()?.rawValue
+                                if (hit != null && hit.startsWith("https://")) {
+                                    scanningQr = false
+                                    serverBase = hit.trimEnd('/')
+                                    getSharedPreferences("studio", MODE_PRIVATE).edit().putString("server", serverBase).apply()
+                                    runOnUiThread { statusTxt.text = "Paired: $serverBase" }
+                                    startNetworkLoop()
+                                }
+                            }
+                            .addOnCompleteListener { proxy.close() }
+                    } else {
+                        proxy.close()
+                    }
+                } else {
+                    pushFrameToWebRtc(proxy)
+                    proxy.close()
+                }
+            }
+
+            provider.unbindAll()
+            camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, videoCapture, analysis)
+            camera?.cameraInfo?.zoomState?.observe(this) { zs ->
+                minZoom = zs.minZoomRatio
+                maxZoom = zs.maxZoomRatio
+                zoomTxt.text = String.format(Locale.US, "%.1fx", zs.zoomRatio)
+            }
+            updateMicInfo()
+            if (serverBase != null) startNetworkLoop()
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun pushFrameToWebRtc(proxy: ImageProxy) {
+        val src = videoSource ?: return
+        val planes = proxy.planes
+        if (planes.size < 3) return
+        val w = proxy.width
+        val h = proxy.height
+        val i420 = JavaI40Buffer.allocate(w, h)
+        copyPlane(planes[0].buffer, planes[0].rowStride, planes[0].pixelStride, i420.dataY, i420.strideY, w, h)
+        copyPlane(planes[1].buffer, planes[1].rowStride, planes[1].pixelStride, i420.dataU, i420.strideU, w / 2, h / 2)
+        copyPlane(planes[2].buffer, planes[2].rowStride, planes[2].pixelStride, i420.dataV, i420.strideV, w / 2, h / 2)
+        val frame = VideoFrame(i420, proxy.imageInfo.rotationDegrees, System.nanoTime())
+        src.capturerObserver.onFrameCaptured(frame)
+        frame.release()
+    }
+
+    private fun copyPlane(
+        src: ByteBuffer, srcStride: Int, pixelStride: Int,
+        dst: ByteBuffer, dstStride: Int, w: Int, h: Int
+    ) {
+        src.rewind()
+        dst.rewind()
+        for (y in 0 until h) {
+            val rowStart = y * srcStride
+            val dstStart = y * dstStride
+            if (pixelStride == 1) {
+                for (x in 0 until w) dst.put(dstStart + x, src.get(rowStart + x))
+            } else {
+                for (x in 0 until w) dst.put(dstStart + x, src.get(rowStart + x * pixelStride))
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startRecording() {
+        val vc = videoCapture ?: return
+        if (activeRecording != null) return
+        val name = "Studio-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val cv = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/StudioMonitor")
+        }
+        val out = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(cv)
+            .build()
+        activeRecording = vc.output.prepareRecording(this, out)
+            .withAudioEnabled()
+            .start(ContextCompat.getMainExecutor(this)) { ev ->
+                when (ev) {
+                    is VideoRecordEvent.Start -> {
+                        recBtn.text = "Stop"
+                        statusTxt.text = "Recording to Gallery…"
+                        postJson("/api/rec_state", JSONObject().put("recording", true))
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        activeRecording = null
+                        recBtn.text = "Record"
+                        statusTxt.text = if (ev.hasError()) "Record error: ${ev.error}" else "Saved to Gallery ✓"
+                        postJson("/api/rec_state", JSONObject().put("recording", false))
+                    }
+                }
+            }
+    }
+
+    private fun stopRecording() {
+        activeRecording?.stop()
+        activeRecording = null
+    }
+
+    private var netStarted = false
+    private fun startNetworkLoop() {
+        if (netStarted) return
+        netStarted = true
+        netExec.execute {
+            val st = getJson("/api/status")
+            if (st != null) {
+                lastNeedOffer = st.optInt("need_offer", 0)
+                lastRecSeq = st.optInt("rec_seq", 0)
+                lastCamSeq = st.optInt("cam_seq", 0)
+                sendBattery()
+                updateMicInfo()
+                createAndSendOffer()
+            }
+            while (running) {
+                try {
+                    Thread.sleep(600)
+                    val cur = getJson("/api/status") ?: continue
+                    if (cur.optInt("need_offer", 0) > lastNeedOffer) {
+                        lastNeedOffer = cur.optInt("need_offer", 0)
+                        createAndSendOffer()
+                    }
+                    if (cur.optInt("rec_seq", 0) > lastRecSeq) {
+                        lastRecSeq = cur.optInt("rec_seq", 0)
+                        val cmd = cur.optString("rec_cmd", "")
+                        runOnUiThread {
+                            if (cmd == "start" && activeRecording == null) startRecording()
+                            else if (cmd == "stop" && activeRecording != null) stopRecording()
+                        }
+                    }
+                    if (cur.optInt("cam_seq", 0) > lastCamSeq) {
+                        lastCamSeq = cur.optInt("cam_seq", 0)
+                        if (!cur.isNull("cam_zoom")) {
+                            val z = cur.optDouble("cam_zoom", 1.0).toFloat().coerceIn(minZoom, maxZoom)
+                            runOnUiThread { camera?.cameraControl?.setZoomRatio(z) }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun createAndSendOffer() {
+        val f = pcFactory ?: return
+        peerConn?.close()
+        val cfg = PeerConnection.RTCConfiguration(emptyList())
+        peerConn = f.createPeerConnection(cfg, object : PeerConnection.Observer {
+            override fun onIceCandidate(c: IceCandidate?) {}
+            override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
+            override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
+            override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
+                runOnUiThread {
+                    if (s == PeerConnection.IceConnectionState.CONNECTED) statusTxt.text = "Connected to Mac ✓"
+                }
+            }
+            override fun onIceConnectionReceivingChange(b: Boolean) {}
+            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {}
+            override fun onAddStream(s: MediaStream?) {}
+            override fun onRemoveStream(s: MediaStream?) {}
+            override fun onDataChannel(d: DataChannel?) {}
+            override fun onRenegotiationNeeded() {}
+            override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {}
+        })
+        videoTrack?.let { peerConn?.addTrack(it, listOf("studio")) }
+        audioTrack?.let { peerConn?.addTrack(it, listOf("studio")) }
+
+        peerConn?.createOffer(object : SdpObserver {
+            override fun onCreateSuccess(sdp: SessionDescription) {
+                peerConn?.setLocalDescription(this, sdp)
+                netExec.execute {
+                    Thread.sleep(1200)
+                    val localSdp = peerConn?.localDescription?.description ?: sdp.description
+                    val res = postJson("/api/offer", JSONObject().put("sdp", localSdp))
+                    val sess = res?.optInt("session", 0) ?: 0
+                    if (sess > 0) {
+                        for (i in 0 until 40) {
+                            Thread.sleep(400)
+                            val ans = getJson("/api/answer?session=$sess")
+                            val ansSdp = ans?.optString("sdp", "")
+                            if (!ansSdp.isNullOrEmpty()) {
+                                peerConn?.setRemoteDescription(object : SdpObserver {
+                                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                                    override fun onSetSuccess() {}
+                                    override fun onCreateFailure(p0: String?) {}
+                                    override fun onSetFailure(p0: String?) {}
+                                }, SessionDescription(SessionDescription.Type.ANSWER, ansSdp))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            override fun onSetSuccess() {}
+            override fun onCreateFailure(p0: String?) {}
+            override fun onSetFailure(p0: String?) {}
+        }, MediaConstraints())
+    }
+
+    private fun updateMicInfo() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val devs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        val usb = devs.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+        }
+        val label = (usb?.productName ?: devs.firstOrNull()?.productName ?: "Phone Mic").toString()
+        runOnUiThread { infoTxt.text = "Mic: $label" }
+        postJson("/api/mic", JSONObject().put("label", label))
+    }
+
+    private fun sendBattery() {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val lvl = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        postJson("/api/bat", JSONObject().put("bat", lvl).put("chg", bm.isCharging))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager.unregisterListener(this)
+    }
+
+    override fun onSensorChanged(ev: SensorEvent) {
+        if (ev.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+        val gx = ev.values[0]; val gy = ev.values[1]; val gz = ev.values[2]
+        val angle = (((atan2(gy.toDouble(), -gx.toDouble()) * 180.0 / Math.PI) + 360.0) % 360.0).roundToInt()
+        val lean = (atan2(hypot(gx.toDouble(), gy.toDouble()), abs(gz.toDouble())) * 180.0 / Math.PI).roundToInt()
+        val r = when {
+            angle <= 35 || angle >= 325 -> 270
+            angle in 145..215 -> 90
+            else -> 0
+        }
+        val now = System.currentTimeMillis()
+        if (r == lastRot && angle == lastTilt && lean == lastRoll) return
+        if (r == lastRot && now - lastOrientSent < 300) return
+        lastRot = r; lastTilt = angle; lastRoll = lean; lastOrientSent = now
+        postJson("/api/orient", JSONObject().put("rot", r).put("tilt", angle).put("roll", lean))
+    }
+
+    override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+
+    private fun getJson(path: String): JSONObject? {
+        val base = serverBase ?: return null
+        return try {
+            val conn = URL(base + path).openConnection() as HttpsURLConnection
+            conn.connectTimeout = 2000; conn.readTimeout = 2000
+            val txt = BufferedReader(InputStreamReader(conn.inputStream)).readText()
+            JSONObject(txt)
+        } catch (_: Exception) { null }
+    }
+
+    private fun postJson(path: String, body: JSONObject): JSONObject? {
+        val base = serverBase ?: return null
+        return try {
+            val conn = URL(base + path).openConnection() as HttpsURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+            val txt = BufferedReader(InputStreamReader(conn.inputStream)).readText()
+            JSONObject(txt)
+        } catch (_: Exception) { null }
+    }
+
+    private fun trustLocalHttps() {
+        val tm = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(c: Array<X509Certificate>, a: String) {}
+            override fun checkServerTrusted(c: Array<X509Certificate>, a: String) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+        })
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, tm, SecureRandom())
+        HttpsURLConnection.setDefaultSSLSocketFactory(ctx.socketFactory)
+        HttpsURLConnection.setDefaultHostnameVerifier(HostnameVerifier { _, _ -> true })
+    }
+
+    override fun onDestroy() {
+        running = false
+        super.onDestroy()
+    }
+}
