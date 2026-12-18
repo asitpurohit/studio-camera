@@ -31,7 +31,10 @@ class BitmapVideoRecorder(
     private var inputSurface: Surface? = null
     private var muxer: MediaMuxer? = null
     private var pfd: ParcelFileDescriptor? = null
-    private var outUri: Uri? = null
+    var outUri: Uri? = null
+        private set
+    var outName: String = ""
+        private set
     private var audioRecord: AudioRecord? = null
 
     private var videoTrackIdx = -1
@@ -49,6 +52,7 @@ class BitmapVideoRecorder(
         val w = (width and -2).coerceAtLeast(360)
         val h = (height and -2).coerceAtLeast(360)
         val name = "Studio-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        outName = "$name.mp4"
         val cv = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")

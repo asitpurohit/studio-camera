@@ -12,6 +12,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Bundle
 import android.provider.MediaStore
@@ -133,6 +134,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastCamSeq = 0
     private var lastFocusSeq = 0
     private var lastBgImgSeq = 0
+    private var lastTakeActSeq = 0
+    private var lastTakeUri: Uri? = null
+    private var lastTakeName: String = ""
 
     private lateinit var sensorManager: SensorManager
     private var lastOrientSent = 0L
@@ -389,14 +393,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 when (ev) {
                     is VideoRecordEvent.Start -> {
                         recBtn.text = "Stop"
-                        statusTxt.text = "Recording to Gallery…"
-                        postJson("/api/rec_state", JSONObject().put("recording", true))
+                        statusTxt.text = "Recording…"
+                        netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true)) }
                     }
                     is VideoRecordEvent.Finalize -> {
                         activeRecording = null
                         recBtn.text = "Record"
-                        statusTxt.text = if (ev.hasError()) "Record error: ${ev.error}" else "Saved to Gallery ✓"
-                        postJson("/api/rec_state", JSONObject().put("recording", false))
+                        val uri = ev.outputResults.outputUri
+                        if (ev.hasError()) {
+                            statusTxt.text = "Record error: ${ev.error}"
+                            netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", false)) }
+                        } else {
+                            statusTxt.text = "Choose where to save on Mac…"
+                            netExec.execute {
+                                postJson("/api/rec_state", JSONObject().put("recording", false))
+                                notifyTakeReady(uri, "$name.mp4")
+                            }
+                        }
                     }
                 }
             }
@@ -407,16 +420,79 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (fx != null) {
             fxRecorder = null
             recBtn.text = "Record"
-            statusTxt.text = "Saving FX to Gallery…"
+            statusTxt.text = "Finalizing FX…"
             netExec.execute {
                 fx.stop()
                 postJson("/api/rec_state", JSONObject().put("recording", false))
-                runOnUiThread { statusTxt.text = "Saved FX to Gallery ✓" }
+                val uri = fx.outUri
+                if (uri != null) {
+                    notifyTakeReady(uri, fx.outName)
+                } else {
+                    runOnUiThread { statusTxt.text = "Record error" }
+                }
             }
             return
         }
         activeRecording?.stop()
         activeRecording = null
+    }
+
+    private fun notifyTakeReady(uri: Uri, name: String) {
+        val size = try {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+        } catch (_: Exception) { 0L }
+        lastTakeUri = uri
+        lastTakeName = name
+        postJson("/api/take_ready", JSONObject().put("name", name).put("size", size))
+        runOnUiThread { statusTxt.text = "Take ready — choose on Mac" }
+    }
+
+    private fun handleTakeAction(action: String) {
+        val uri = lastTakeUri ?: return
+        val name = lastTakeName.ifEmpty { "studio-take.mp4" }
+        when (action) {
+            "mac" -> {
+                runOnUiThread { statusTxt.text = "Sending to Mac…" }
+                val base = serverBase ?: return
+                try {
+                    val enc = java.net.URLEncoder.encode(name, "UTF-8")
+                    val conn = URL("$base/api/upload?name=$enc&mode=mac").openConnection() as HttpsURLConnection
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.setChunkedStreamingMode(65536)
+                    conn.setRequestProperty("Content-Type", "video/mp4")
+                    contentResolver.openInputStream(uri)?.use { inp ->
+                        conn.outputStream.use { out ->
+                            val buf = ByteArray(65536)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    val code = conn.responseCode
+                    if (code == 200) {
+                        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                        lastTakeUri = null
+                        runOnUiThread { statusTxt.text = "Moved to Mac Downloads ✓" }
+                    } else {
+                        runOnUiThread { statusTxt.text = "Mac upload failed ($code)" }
+                    }
+                } catch (_: Exception) {
+                    runOnUiThread { statusTxt.text = "Mac upload failed" }
+                }
+            }
+            "phone" -> {
+                lastTakeUri = null
+                runOnUiThread { statusTxt.text = "Saved to Gallery ✓" }
+            }
+            "discard" -> {
+                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                lastTakeUri = null
+                runOnUiThread { statusTxt.text = "Discarded" }
+            }
+        }
     }
 
     private var netStarted = false
@@ -434,6 +510,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 lastRecSeq = st.optInt("rec_seq", 0)
                 lastCamSeq = st.optInt("cam_seq", 0)
                 lastFocusSeq = st.optInt("cam_focus_seq", 0)
+                lastTakeActSeq = st.optInt("take_act_seq", 0)
                 sendBattery()
                 updateMicInfo()
                 createAndSendOffer()
@@ -469,6 +546,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     if (imgSeq > lastBgImgSeq) {
                         lastBgImgSeq = imgSeq
                         fetchBgImage()
+                    }
+                    val takeActSeq = cur.optInt("take_act_seq", 0)
+                    if (takeActSeq > lastTakeActSeq) {
+                        lastTakeActSeq = takeActSeq
+                        val act = cur.optString("take_action", "")
+                        if (act.isNotEmpty()) handleTakeAction(act)
                     }
                     if (cur.optInt("cam_seq", 0) > lastCamSeq) {
                         lastCamSeq = cur.optInt("cam_seq", 0)
