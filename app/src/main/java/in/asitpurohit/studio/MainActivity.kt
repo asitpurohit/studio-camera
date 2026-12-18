@@ -677,10 +677,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    @Synchronized
     private fun createAndSendOffer() {
         val f = pcFactory ?: return
         val myToken = offerToken.incrementAndGet()
-        peerConn?.close()
+        isConnected = false
+        try { peerConn?.close() } catch (_: Throwable) {}
         val cfg = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         }
@@ -918,6 +920,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
             val probe = "STUDIO_DISCOVER".toByteArray()
             val buf = ByteArray(512)
+            var lastUrl = ""
+            var lastAttemptMs = 0L
             while (running) {
                 try {
                     if (!isConnected) {
@@ -943,7 +947,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     val msg = String(pkt.data, 0, pkt.length)
                     val obj = JSONObject(msg)
                     val url = obj.optString("url", "").trimEnd('/')
-                    if (obj.optInt("studio", 0) == 1 && url.startsWith("https://") && (!isConnected || url != serverBase)) {
+                    val now = System.currentTimeMillis()
+                    if (obj.optInt("studio", 0) == 1 && url.startsWith("https://") && !isConnected && (url != lastUrl || now - lastAttemptMs > 10_000L)) {
+                        lastUrl = url
+                        lastAttemptMs = now
                         serverBase = url
                         scanningQr = false
                         getSharedPreferences("studio", MODE_PRIVATE).edit().putString("server", url).apply()
