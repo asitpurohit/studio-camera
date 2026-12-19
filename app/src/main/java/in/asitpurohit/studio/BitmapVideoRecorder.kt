@@ -41,6 +41,7 @@ class BitmapVideoRecorder(
     private var audioTrackIdx = -1
     private var muxerStarted = false
     @Volatile private var recording = false
+    @Volatile var paused = false
     private var startNs = 0L
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
@@ -108,7 +109,7 @@ class BitmapVideoRecorder(
     }
 
     fun drawFrame(bmp: Bitmap) {
-        if (!recording) return
+        if (!recording || paused) return
         val surf = inputSurface ?: return
         try {
             val canvas = surf.lockCanvas(null)
@@ -146,7 +147,7 @@ class BitmapVideoRecorder(
         val info = MediaCodec.BufferInfo()
         while (recording) {
             val read = ar.read(buf, 0, buf.size)
-            if (read > 0) {
+            if (read > 0 && !paused) {
                 val idx = ac.dequeueInputBuffer(10_000)
                 if (idx >= 0) {
                     val ib = ac.getInputBuffer(idx) ?: continue

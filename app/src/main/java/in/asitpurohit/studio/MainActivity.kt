@@ -437,7 +437,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     is VideoRecordEvent.Start -> {
                         recBtn.text = "Stop"
                         statusTxt.text = "Recording…"
-                        netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true)) }
+                        netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true).put("paused", false)) }
+                    }
+                    is VideoRecordEvent.Pause -> {
+                        statusTxt.text = "Paused"
+                        netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true).put("paused", true)) }
+                    }
+                    is VideoRecordEvent.Resume -> {
+                        statusTxt.text = "Recording…"
+                        netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true).put("paused", false)) }
                     }
                     is VideoRecordEvent.Finalize -> {
                         activeRecording = null
@@ -445,11 +453,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         val uri = ev.outputResults.outputUri
                         if (ev.hasError()) {
                             statusTxt.text = "Record error: ${ev.error}"
-                            netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", false)) }
+                            netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", false).put("paused", false)) }
                         } else {
                             statusTxt.text = "Choose where to save on Mac…"
                             netExec.execute {
-                                postJson("/api/rec_state", JSONObject().put("recording", false))
+                                postJson("/api/rec_state", JSONObject().put("recording", false).put("paused", false))
                                 notifyTakeReady(uri, "$name.mp4")
                             }
                         }
@@ -478,6 +486,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         activeRecording?.stop()
         activeRecording = null
+    }
+
+    private fun pauseRecording() {
+        val fx = fxRecorder
+        if (fx != null) {
+            fx.paused = true
+            statusTxt.text = "Paused"
+            netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true).put("paused", true)) }
+            return
+        }
+        activeRecording?.pause()
+    }
+
+    private fun resumeRecording() {
+        val fx = fxRecorder
+        if (fx != null) {
+            fx.paused = false
+            statusTxt.text = "Recording FX…"
+            netExec.execute { postJson("/api/rec_state", JSONObject().put("recording", true).put("paused", false)) }
+            return
+        }
+        activeRecording?.resume()
     }
 
     private fun notifyTakeReady(uri: Uri, name: String) {
@@ -582,6 +612,65 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     runOnUiThread { statusTxt.text = "Mac mic merge failed" }
                 }
             }
+            "review" -> {
+                runOnUiThread { statusTxt.text = "Sending preview to Mac…" }
+                val base = serverBase ?: return
+                try {
+                    val enc = java.net.URLEncoder.encode(name, "UTF-8")
+                    val conn = URL("$base/api/upload?name=$enc&mode=review").openConnection() as HttpsURLConnection
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.setChunkedStreamingMode(65536)
+                    conn.setRequestProperty("Content-Type", "video/mp4")
+                    contentResolver.openInputStream(uri)?.use { inp ->
+                        conn.outputStream.use { out ->
+                            val buf = ByteArray(65536)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    val code = conn.responseCode
+                    runOnUiThread {
+                        statusTxt.text = if (code == 200) "Reviewing on Mac…" else "Preview upload failed ($code)"
+                    }
+                } catch (_: Exception) {
+                    runOnUiThread { statusTxt.text = "Preview upload failed" }
+                }
+            }
+            "dl_fixed" -> {
+                runOnUiThread { statusTxt.text = "Saving merged video…" }
+                val base = serverBase ?: return
+                try {
+                    val enc = java.net.URLEncoder.encode(name, "UTF-8")
+                    val cv = ContentValues().apply {
+                        put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                        put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/StudioMonitor")
+                    }
+                    val outUri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+                    if (outUri != null) {
+                        val dlConn = URL("$base/api/fixed_take/$enc").openConnection() as HttpsURLConnection
+                        dlConn.inputStream.use { inp ->
+                            contentResolver.openOutputStream(outUri)?.use { out ->
+                                val buf = ByteArray(65536)
+                                while (true) {
+                                    val n = inp.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                        }
+                        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                        lastTakeUri = null
+                        runOnUiThread { statusTxt.text = "Saved (Mac Mic) to Gallery ✓" }
+                    }
+                } catch (_: Exception) {
+                    runOnUiThread { statusTxt.text = "Save failed" }
+                }
+            }
             "discard" -> {
                 try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
                 lastTakeUri = null
@@ -632,6 +721,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         runOnUiThread {
                             if (cmd == "start" && !busy) startRecording()
                             else if (cmd == "stop" && busy) stopRecording()
+                            else if (cmd == "pause" && busy) pauseRecording()
+                            else if (cmd == "resume" && busy) resumeRecording()
                         }
                     }
                     val newBgMode = cur.optString("bg_mode", "off")
