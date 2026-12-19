@@ -10,6 +10,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
@@ -27,6 +29,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
@@ -691,10 +697,85 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                 runOnUiThread { startCamera() }
                             }
                         }
+                        val iso = cur.optInt("cam_iso", 0)
+                        val shutter = cur.optInt("cam_shutter", 0)
+                        val wb = cur.optString("cam_wb", "auto")
+                        val aeLock = cur.optBoolean("cam_ae_lock", false)
+                        val awbLock = cur.optBoolean("cam_awb_lock", false)
+                        val afMode = cur.optString("cam_af_mode", "auto")
+                        val focusDist = cur.optDouble("cam_focus_dist", 0.0).toFloat().coerceIn(0f, 1f)
+                        val stab = cur.optBoolean("cam_stab", true)
+                        runOnUiThread {
+                            camera?.let { applyProControls(it, iso, shutter, wb, aeLock, awbLock, afMode, focusDist, stab) }
+                        }
                     }
                 } catch (_: Exception) {}
             }
         }
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyProControls(
+        cam: Camera,
+        iso: Int,
+        shutterDenom: Int,
+        wb: String,
+        aeLock: Boolean,
+        awbLock: Boolean,
+        afMode: String,
+        focusDist: Float,
+        stab: Boolean
+    ) {
+        try {
+            val c2Info = Camera2CameraInfo.from(cam.cameraInfo)
+            val c2Ctrl = Camera2CameraControl.from(cam.cameraControl)
+            val builder = CaptureRequestOptions.Builder()
+
+            if (iso > 0 || shutterDenom > 0) {
+                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                val isoRange = c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                val expRange = c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                val targetIso = if (iso > 0) iso else 400
+                val targetExp = if (shutterDenom > 0) 1_000_000_000L / shutterDenom.toLong() else 16_666_666L
+                val safeIso = if (isoRange != null) targetIso.coerceIn(isoRange.lower, isoRange.upper) else targetIso
+                val safeExp = if (expRange != null) targetExp.coerceIn(expRange.lower, expRange.upper) else targetExp
+                builder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, safeIso)
+                builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, safeExp)
+            } else {
+                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+
+            val awbVal = when (wb) {
+                "daylight" -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+                "cloudy" -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+                "tungsten" -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+                "fluorescent" -> CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+                "shade" -> CaptureRequest.CONTROL_AWB_MODE_SHADE
+                else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
+            }
+            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awbVal)
+            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLock)
+            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, awbLock)
+
+            if (afMode == "manual") {
+                val minDist = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, (focusDist * minDist).coerceIn(0f, minDist))
+            } else {
+                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            }
+
+            builder.setCaptureRequestOption(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (stab) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+            builder.setCaptureRequestOption(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (stab) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            )
+
+            c2Ctrl.captureRequestOptions = builder.build()
+        } catch (_: Exception) {}
     }
 
     @Synchronized
